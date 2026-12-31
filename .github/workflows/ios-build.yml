@@ -1,0 +1,120 @@
+name: Build Volo Browser iOS (unsigned IPA)
+
+# Builds an UNSIGNED .ipa on a macOS runner. An unsigned IPA does not
+# install on a normal iPhone — installable distribution needs an Apple
+# Developer Program account ($99/year) for signing + TestFlight/App Store,
+# or a sideloading tool (AltStore/SideStore) that re-signs with the user's
+# own Apple ID. See README.md in this folder.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional: GitHub Release tag to attach the IPA to (e.g. v1.1.0-ios). Leave empty to only upload a workflow artifact."
+        required: false
+        default: ""
+  push:
+    paths:
+      - "browser-ios/**"
+      - "VoloBrowser/**"
+      - "VoloBrowser.xcodeproj/**"
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate Xcode project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "VoloBrowser.xcodeproj" ]; then
+            echo "project=VoloBrowser.xcodeproj" >> "$GITHUB_OUTPUT"
+          elif [ -d "browser-ios/VoloBrowser.xcodeproj" ]; then
+            echo "project=browser-ios/VoloBrowser.xcodeproj" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::VoloBrowser.xcodeproj not found at repo root or browser-ios/"
+            exit 1
+          fi
+          xcodebuild -version
+
+      - name: Generate app icon from repo logo if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          ICON_DIR="$(dirname "${{ steps.locate.outputs.project }}")/VoloBrowser/Assets.xcassets/AppIcon.appiconset"
+          if [ ! -f "$ICON_DIR/icon-1024.png" ] && [ -f "assets/logo.png" ]; then
+            mkdir -p "$ICON_DIR"
+            python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
+            python3 - <<'PY'
+          from PIL import Image
+          im = Image.open("assets/logo.png").convert("RGB")
+          im = im.resize((1024, 1024), Image.LANCZOS)
+          im.save("icon-1024.png", "PNG")
+          PY
+            mv icon-1024.png "$ICON_DIR/icon-1024.png"
+            echo "Generated $ICON_DIR/icon-1024.png from assets/logo.png"
+          fi
+          ls -lh "$ICON_DIR"
+
+      - name: Build app for iOS device (code signing disabled)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "${{ steps.locate.outputs.project }}" \
+            -scheme VoloBrowser \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/Volo Browser.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Built app not found at $APP_PATH"
+            find build -name "*.app" -maxdepth 6 || true
+            exit 1
+          fi
+          rm -rf Payload Volo-Browser-1.1.0-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry Volo-Browser-1.1.0-unsigned.ipa Payload
+          ls -lh Volo-Browser-1.1.0-unsigned.ipa
+          unzip -l Volo-Browser-1.1.0-unsigned.ipa | head -20
+
+      - name: Upload IPA as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Volo-Browser-1.1.0-unsigned-ipa
+          path: Volo-Browser-1.1.0-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Attach IPA to GitHub Release
+        if: ${{ github.ref == 'refs/heads/main' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || 'v1.1.0-ios' }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" Volo-Browser-1.1.0-unsigned.ipa --clobber
+          else
+            gh release create "$RELEASE_TAG" Volo-Browser-1.1.0-unsigned.ipa \
+              --title "Volo Browser iOS $RELEASE_TAG (unsigned)" \
+              --notes "Unsigned IPA built by GitHub Actions. It does not install on a normal iPhone without signing: use AltStore/SideStore to re-sign with your own Apple ID, or an Apple Developer Program account for TestFlight/App Store."
+          fi
